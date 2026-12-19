@@ -1,0 +1,24 @@
+{
+  "id": "official.system-tray",
+  "name": "系统托盘常驻",
+  "version": "1.0.0",
+  "publisher": "Vantaloom",
+  "official": true,
+  "defaultEnabled": true,
+  "wakeOnBoot": true,
+  "category": "panel",
+  "summary": "跨平台零 CGO 原生系统托盘图标与快捷控制菜单（Windows / macOS / Linux）",
+  "description": "随内核后台启动自动常驻系统状态栏（Windows Win32 Shell_NotifyIconW、macOS Cocoa NSStatusItem + Dock 唤醒、Linux 纯 Go DBus StatusNotifierItem），提供一键打开工作台、定位便携存储目录、重启与安全退出。",
+  "hue": 156,
+  "hasSettings": true,
+  "routes": [
+    "/official.system-tray/"
+  ],
+  "provides": [
+    "official.system-tray"
+  ],
+  "permissions": ["process"],
+  "frontend": {
+    "entry": "web/index.mjs"
+  }
+}
