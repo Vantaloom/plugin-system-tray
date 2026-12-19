@@ -52,7 +52,7 @@ func resolvePortableRoot(dataDir string) string {
 		binName = "vantaloom.exe"
 	}
 	cur := filepath.Clean(dataDir)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 8; i++ {
 		if _, err := os.Stat(filepath.Join(cur, binName)); err == nil {
 			return cur
 		}
@@ -73,15 +73,27 @@ func (c *trayController) findDesktopShellBinary() string {
 	if runtime.GOOS == "windows" {
 		ext = ".exe"
 	}
-	rel := filepath.Join("market-plugins", "official.desktop-shell", "bin", runtime.GOOS+"-"+runtime.GOARCH, "plugin"+ext)
-	for _, base := range []string{
-		c.dataDir,
-		filepath.Join(c.rootDir, "profiles", "local"),
-	} {
-		cand := filepath.Join(base, rel)
-		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
-			return cand
+	platDir := runtime.GOOS + "-" + runtime.GOARCH
+
+	// 1. Check active version recorded in `<Root>/kernel/active-plugin-versions.json`.
+	if raw, err := os.ReadFile(filepath.Join(c.rootDir, "kernel", "active-plugin-versions.json")); err == nil {
+		var doc struct {
+			Active map[string]string `json:"active"`
 		}
+		if json.Unmarshal(raw, &doc) == nil && doc.Active != nil {
+			if ver := strings.TrimSpace(doc.Active["official.desktop-shell"]); ver != "" && !strings.Contains(ver, "..") {
+				cand := filepath.Join(c.rootDir, "runtime", "store", "official.desktop-shell", ver, "bin", platDir, "plugin"+ext)
+				if st, sErr := os.Stat(cand); sErr == nil && !st.IsDir() {
+					return cand
+				}
+			}
+		}
+	}
+
+	// 2. Fallback to newest version directory in `<Root>/runtime/store/official.desktop-shell/*/bin/<os-arch>/plugin(.exe)`.
+	storeGlob := filepath.Join(c.rootDir, "runtime", "store", "official.desktop-shell", "*", "bin", platDir, "plugin"+ext)
+	if matches, err := filepath.Glob(storeGlob); err == nil && len(matches) > 0 {
+		return matches[len(matches)-1]
 	}
 	return ""
 }
@@ -90,7 +102,8 @@ func (c *trayController) handleAction(action string) {
 	switch action {
 	case "open":
 		if shellBin := c.findDesktopShellBinary(); shellBin != "" {
-			cmd := exec.Command(shellBin, "--open-window")
+			cmd := exec.Command(shellBin, "--open-window", "--root", c.rootDir)
+			cmd.Dir = c.rootDir
 			cmd.Env = filterOutInternalEnv(os.Environ())
 			_ = cmd.Start()
 			return
@@ -152,6 +165,8 @@ func openURLOrPath(target string) {
 }
 
 func main() {
+	maybeRunPlatformHelper()
+
 	plugin.Run("official.system-tray", func(env plugin.RuntimeEnv, scope *plugin.Scope, mux *http.ServeMux) error {
 		releaseLease := env.AcquireLeaseContext(scope.Context(), "resident-system-tray")
 		scope.OnDispose(releaseLease)

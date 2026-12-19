@@ -3,6 +3,7 @@ module github.com/vantaloom/plugin-system-tray
 go 1.26.0
 
 require (
+	github.com/ebitengine/purego v0.11.3
 	github.com/godbus/dbus/v5 v5.1.0
 	vantaloom.dev/sdk/go v0.0.0
 )

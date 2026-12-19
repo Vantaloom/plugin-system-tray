@@ -1,114 +1,268 @@
 //go:build darwin
 
+// Pure-Go zero-CGO macOS `NSStatusItem` + `NSMenu` driver via `github.com/ebitengine/purego` and
+// `purego/objc` dynamic symbol loading (`libobjc.A.dylib`, `Foundation`, `AppKit`, `CoreGraphics`).
+// Never invokes `/usr/bin/clang` and never requires Xcode Command Line Tools on end-user Macs.
 package main
 
 import (
 	"bufio"
 	"context"
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
+	"time"
+
+	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
 )
 
-const cocoaTrayObjCSource = `
-#import <Cocoa/Cocoa.h>
-#include <stdio.h>
+const macOSTrayHelperFlag = "--macos-tray-helper"
 
-@interface VTLTrayDelegate : NSObject <NSApplicationDelegate>
-@property (strong, nonatomic) NSStatusItem *statusItem;
-@end
-
-@implementation VTLTrayDelegate
-
-- (void)emit:(NSString *)cmd {
-    fprintf(stdout, "ACTION:%s\n", [cmd UTF8String]);
-    fflush(stdout);
+func init() {
+	if slices.Contains(os.Args[1:], macOSTrayHelperFlag) {
+		runtime.LockOSThread()
+	}
 }
 
-- (void)onOpen:(id)sender    { [self emit:@"open"]; }
-- (void)onFolder:(id)sender  { [self emit:@"folder"]; }
-- (void)onRestart:(id)sender { [self emit:@"restart"]; }
-- (void)onQuit:(id)sender    { [self emit:@"quit"]; }
-
-- (void)applicationDidFinishLaunching:(NSNotification *)notification {
-    self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
-    self.statusItem.button.title = @"VTL";
-    self.statusItem.button.toolTip = @"Vantaloom 1.0";
-
-    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Vantaloom"];
-    [menu addItemWithTitle:@"打开 Vantaloom 工作台" action:@selector(onOpen:) keyEquivalent:@""];
-    [menu addItemWithTitle:@"打开便携存储目录" action:@selector(onFolder:) keyEquivalent:@""];
-    [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"重启后台服务" action:@selector(onRestart:) keyEquivalent:@""];
-    [menu addItemWithTitle:@"退出 Vantaloom" action:@selector(onQuit:) keyEquivalent:@"q"];
-    for (NSMenuItem *item in menu.itemArray) {
-        item.target = self;
-    }
-    self.statusItem.menu = menu;
-    fprintf(stdout, "READY\n");
-    fflush(stdout);
+func nsString(s string) objc.ID {
+	// Include trailing NUL byte so Objective-C `stringWithUTF8String:` reads a valid C string.
+	buf := append([]byte(s), 0)
+	return objc.ID(objc.GetClass("NSString")).Send(objc.RegisterName("stringWithUTF8String:"), &buf[0])
 }
 
-- (BOOL)applicationShouldHandleReopen:(NSApplication *)theApplication hasVisibleWindows:(BOOL)flag {
-    [self emit:@"open"];
-    return YES;
+func emitHelperLine(line string) {
+	fmt.Fprintln(os.Stdout, line)
 }
-@end
 
-int main(int argc, const char * argv[]) {
-    @autoreleasepool {
-        NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        VTLTrayDelegate *del = [[VTLTrayDelegate alloc] init];
-        [app setDelegate:del];
-        [app run];
-    }
-    return 0;
-}
-`
-
-func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
-	helperDir := filepath.Join(ctrl.dataDir, "tray-helper")
-	_ = os.MkdirAll(helperDir, 0o755)
-	srcPath := filepath.Join(helperDir, "vtl_tray.m")
-	binPath := filepath.Join(helperDir, "vtl_tray_helper")
-
-	if _, err := os.Stat(binPath); err != nil {
-		if err := os.WriteFile(srcPath, []byte(cocoaTrayObjCSource), 0o644); err != nil {
-			ctrl.status.set("macos-nsstatusitem", false, "", "write cocoa helper failed: "+err.Error())
-			return func() {}
-		}
-		buildCmd := exec.CommandContext(ctx, "/usr/bin/clang", "-x", "objective-c", "-fobjc-arc", "-framework", "Cocoa", "-O2", "-o", binPath, srcPath)
-		if out, err := buildCmd.CombinedOutput(); err != nil {
-			ctrl.status.set("macos-nsstatusitem", false, "", "clang cocoa compile unavailable: "+strings.TrimSpace(string(out)))
-			return func() {}
+func hasAquaWindowServerSession() bool {
+	cgHandle, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+	if err != nil {
+		return false
+	}
+	sym, err := purego.Dlsym(cgHandle, "CGSessionCopyCurrentDictionary")
+	if err != nil || sym == 0 {
+		return false
+	}
+	var copySessionDict func() uintptr
+	purego.RegisterFunc(&copySessionDict, sym)
+	dict := copySessionDict()
+	if dict == 0 {
+		return false
+	}
+	if cfHandle, cfErr := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL); cfErr == nil {
+		if relSym, rErr := purego.Dlsym(cfHandle, "CFRelease"); rErr == nil && relSym != 0 {
+			var cfRelease func(uintptr)
+			purego.RegisterFunc(&cfRelease, relSym)
+			cfRelease(dict)
 		}
 	}
+	return true
+}
 
-	cmd := exec.CommandContext(ctx, binPath)
-	stdout, err := cmd.StdoutPipe()
+// Keep strong Go package references so neither ObjC objects nor callbacks are collected.
+var (
+	pinnedStatusItem objc.ID
+	pinnedMenu       objc.ID
+	pinnedDelegate   objc.ID
+)
+
+func runMacOSPureGoTrayHelper() int {
+	if !hasAquaWindowServerSession() {
+		emitHelperLine("HEADLESS:no active macOS Aqua WindowServer GUI session")
+		return 2
+	}
+	if _, err := purego.Dlopen("/System/Library/Frameworks/Foundation.framework/Foundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err != nil {
+		emitHelperLine("ERR:dlopen Foundation failed: " + err.Error())
+		return 1
+	}
+	if _, err := purego.Dlopen("/System/Library/Frameworks/AppKit.framework/AppKit", purego.RTLD_LAZY|purego.RTLD_GLOBAL); err != nil {
+		emitHelperLine("ERR:dlopen AppKit failed: " + err.Error())
+		return 1
+	}
+
+	selOnOpen := objc.RegisterName("onOpen:")
+	selOnFolder := objc.RegisterName("onFolder:")
+	selOnRestart := objc.RegisterName("onRestart:")
+	selOnQuit := objc.RegisterName("onQuit:")
+	selAppDidFinish := objc.RegisterName("applicationDidFinishLaunching:")
+	selAppReopen := objc.RegisterName("applicationShouldHandleReopen:hasVisibleWindows:")
+
+	delegateClass, err := objc.RegisterClass(
+		"VTLPureGoTrayDelegate",
+		objc.GetClass("NSObject"),
+		nil,
+		nil,
+		[]objc.MethodDef{
+			{
+				Cmd: selOnOpen,
+				Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+					emitHelperLine("ACTION:open")
+				},
+			},
+			{
+				Cmd: selOnFolder,
+				Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+					emitHelperLine("ACTION:folder")
+				},
+			},
+			{
+				Cmd: selOnRestart,
+				Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+					emitHelperLine("ACTION:restart")
+				},
+			},
+			{
+				Cmd: selOnQuit,
+				Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID) {
+					emitHelperLine("ACTION:quit")
+				},
+			},
+			{
+				Cmd: selAppDidFinish,
+				Fn: func(self objc.ID, _ objc.SEL, _ objc.ID) {
+					sysBar := objc.ID(objc.GetClass("NSStatusBar")).Send(objc.RegisterName("systemStatusBar"))
+					// NSVariableStatusItemLength == -1.0 (CGFloat / float64 on 64-bit Darwin)
+					pinnedStatusItem = objc.Send[objc.ID](sysBar, objc.RegisterName("statusItemWithLength:"), float64(-1.0))
+					pinnedStatusItem.Send(objc.RegisterName("retain"))
+
+					btn := pinnedStatusItem.Send(objc.RegisterName("button"))
+					if btn != 0 {
+						btn.Send(objc.RegisterName("setTitle:"), nsString("VTL"))
+						btn.Send(objc.RegisterName("setToolTip:"), nsString("Vantaloom 1.0"))
+					}
+
+					menuAlloc := objc.ID(objc.GetClass("NSMenu")).Send(objc.RegisterName("alloc"))
+					pinnedMenu = menuAlloc.Send(objc.RegisterName("initWithTitle:"), nsString("Vantaloom"))
+
+					addItem := func(title string, action objc.SEL, keyEq string) {
+						item := pinnedMenu.Send(
+							objc.RegisterName("addItemWithTitle:action:keyEquivalent:"),
+							nsString(title),
+							action,
+							nsString(keyEq),
+						)
+						if item != 0 {
+							item.Send(objc.RegisterName("setTarget:"), self)
+						}
+					}
+
+					addItem("打开 Vantaloom 工作台", selOnOpen, "")
+					addItem("打开便携存储目录", selOnFolder, "")
+					sep := objc.ID(objc.GetClass("NSMenuItem")).Send(objc.RegisterName("separatorItem"))
+					pinnedMenu.Send(objc.RegisterName("addItem:"), sep)
+					addItem("重启后台服务", selOnRestart, "")
+					addItem("退出 Vantaloom", selOnQuit, "q")
+
+					pinnedStatusItem.Send(objc.RegisterName("setMenu:"), pinnedMenu)
+					emitHelperLine("READY")
+				},
+			},
+			{
+				Cmd: selAppReopen,
+				Fn: func(_ objc.ID, _ objc.SEL, _ objc.ID, _ bool) bool {
+					emitHelperLine("ACTION:open")
+					return true
+				},
+			},
+		},
+	)
+	if err != nil {
+		emitHelperLine("ERR:register delegate class failed: " + err.Error())
+		return 1
+	}
+
+	// Exit automatically if parent supervisor process closes stdin pipe.
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		os.Exit(0)
+	}()
+
+	nsApp := objc.ID(objc.GetClass("NSApplication")).Send(objc.RegisterName("sharedApplication"))
+	// NSApplicationActivationPolicyAccessory == 1
+	nsApp.Send(objc.RegisterName("setActivationPolicy:"), int64(1))
+	pinnedDelegate = objc.ID(delegateClass).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("init"))
+	nsApp.Send(objc.RegisterName("setDelegate:"), pinnedDelegate)
+	nsApp.Send(objc.RegisterName("run"))
+	return 0
+}
+
+func maybeRunPlatformHelper() {
+	if slices.Contains(os.Args[1:], macOSTrayHelperFlag) {
+		os.Exit(runMacOSPureGoTrayHelper())
+	}
+}
+
+func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
+	selfExe, err := os.Executable()
+	if err != nil {
+		ctrl.status.set("macos-nsstatusitem", false, "", "resolve executable failed: "+err.Error())
+		return func() {}
+	}
+
+	cmd := exec.CommandContext(ctx, selfExe, macOSTrayHelperFlag)
+	cmd.Env = filterOutInternalEnv(os.Environ())
+	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
 		ctrl.status.set("macos-nsstatusitem", false, "", err.Error())
 		return func() {}
 	}
-	if err := cmd.Start(); err != nil {
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
 		ctrl.status.set("macos-nsstatusitem", false, "", err.Error())
 		return func() {}
 	}
-	ctrl.status.set("macos-nsstatusitem", true, "", "Cocoa NSStatusItem helper active")
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		ctrl.status.set("macos-nsstatusitem", false, "", err.Error())
+		return func() {}
+	}
 
+	readyCh := make(chan struct{}, 1)
 	go func() {
 		sc := bufio.NewScanner(stdout)
 		for sc.Scan() {
 			line := strings.TrimSpace(sc.Text())
-			if strings.HasPrefix(line, "ACTION:") {
+			switch {
+			case line == "READY":
+				ctrl.status.set("macos-nsstatusitem", true, "", "Pure-Go AppKit NSStatusItem active (zero CGO)")
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			case strings.HasPrefix(line, "HEADLESS:"):
+				ctrl.status.set("macos-nsstatusitem", false, "", strings.TrimPrefix(line, "HEADLESS:"))
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			case strings.HasPrefix(line, "ERR:"):
+				ctrl.status.set("macos-nsstatusitem", false, "", strings.TrimPrefix(line, "ERR:"))
+				select {
+				case readyCh <- struct{}{}:
+				default:
+				}
+			case strings.HasPrefix(line, "ACTION:"):
 				ctrl.handleAction(strings.TrimPrefix(line, "ACTION:"))
 			}
 		}
 	}()
 
+	select {
+	case <-readyCh:
+	case <-time.After(1500 * time.Millisecond):
+		if b, _, _, _ := ctrl.status.snapshot(); b == "" {
+			ctrl.status.set("macos-nsstatusitem", false, "", "initializing AppKit NSStatusItem")
+		}
+	}
+
 	return func() {
+		_ = stdinPipe.Close()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 			_, _ = cmd.Process.Wait()
