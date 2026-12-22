@@ -1,14 +1,21 @@
 {
   "id": "official.system-tray",
-  "name": "系统托盘常驻",
-  "version": "1.0.0",
+  "name": "系统托盘",
+  "version": "1.1.0",
+  "api": "1.0",
   "publisher": "Vantaloom",
   "official": true,
+  "category": "panel",
+  "summary": "系统托盘图标和快捷菜单",
+  "description": "Vantaloom 运行时在系统托盘显示图标，菜单里可以打开工作台、打开存储目录、重启和退出。支持 Windows、macOS 和 Linux。",
+  "permissions": [
+    "process"
+  ],
+  "grants": [
+    "daemon"
+  ],
   "defaultEnabled": true,
   "wakeOnBoot": true,
-  "category": "panel",
-  "summary": "跨平台零 CGO 原生系统托盘图标与快捷控制菜单（Windows / macOS / Linux）",
-  "description": "随内核后台启动自动常驻系统状态栏（Windows Win32 Shell_NotifyIconW、macOS Cocoa NSStatusItem + Dock 唤醒、Linux 纯 Go DBus StatusNotifierItem），提供一键打开工作台、定位便携存储目录、重启与安全退出。",
   "hue": 156,
   "hasSettings": true,
   "routes": [
@@ -17,7 +24,6 @@
   "provides": [
     "official.system-tray"
   ],
-  "permissions": ["process"],
   "frontend": {
     "entry": "web/index.mjs"
   }

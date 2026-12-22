@@ -1,19 +1,21 @@
 // Binary `plugin-system-tray` (`official.system-tray`) keeps a native OS status-bar / system-tray
-// icon resident (`wakeOnBoot: true` + active Kernel lease) across Windows, macOS, and Linux with zero CGO.
+// icon resident (`wakeOnBoot: true`, kept awake) across Windows, macOS, and Linux with zero CGO.
 package main
 
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
 
 	"vantaloom.dev/sdk/go/plugin"
+	"vantaloom.dev/sdk/go/proc"
 )
 
 type trayStatus struct {
@@ -98,78 +100,49 @@ func (c *trayController) findDesktopShellBinary() string {
 	return ""
 }
 
-func (c *trayController) handleAction(action string) {
+// Whatever the tray starts outlives it: stopping Vantaloom ends the tray before the command that does it is through.
+func (c *trayController) handleAction(action string) error {
 	switch action {
 	case "open":
-		if shellBin := c.findDesktopShellBinary(); shellBin != "" {
-			cmd := exec.Command(shellBin, "--open-window", "--root", c.rootDir)
-			cmd.Dir = c.rootDir
-			cmd.Env = filterOutInternalEnv(os.Environ())
-			_ = cmd.Start()
-			return
+		if shell := c.findDesktopShellBinary(); shell != "" {
+			return c.start(shell, "--open-window", "--root", c.rootDir)
 		}
-		openURLOrPath(c.kernelURL)
+		return proc.Open(c.kernelURL)
 	case "folder":
-		openURLOrPath(c.rootDir)
+		return proc.Open(c.rootDir)
 	case "restart":
-		c.invokeKernelCLI("restart")
+		return c.start(c.kernelBinary(), "restart")
 	case "quit":
-		c.invokeKernelCLI("stop")
+		return c.start(c.kernelBinary(), "stop")
 	}
+	return fmt.Errorf("unknown action %q", action)
 }
 
-func (c *trayController) invokeKernelCLI(sub string) {
-	binName := "vantaloom"
+func (c *trayController) kernelBinary() string {
+	name := "vantaloom"
 	if runtime.GOOS == "windows" {
-		binName = "vantaloom.exe"
+		name += ".exe"
 	}
-	exe := filepath.Join(c.rootDir, binName)
-	if _, err := os.Stat(exe); err != nil {
-		return
-	}
-	cmd := exec.Command(exe, sub)
-	cmd.Dir = c.rootDir
-	cmd.Env = filterOutInternalEnv(os.Environ())
-	_ = cmd.Start()
+	return filepath.Join(c.rootDir, name)
 }
 
-func filterOutInternalEnv(env []string) []string {
-	out := make([]string, 0, len(env))
-	for _, kv := range env {
-		if strings.HasPrefix(kv, "VTL_INTERNAL_TOKEN=") || strings.HasPrefix(kv, "VTL_PLUGIN_ID=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return out
+func (c *trayController) start(program string, args ...string) error {
+	_, err := proc.StartDetached(proc.Spec{Path: program, Args: args, Dir: c.rootDir, Env: proc.UserEnviron(), ShowWindow: true})
+	return err
 }
 
-func openURLOrPath(target string) {
-	if strings.TrimSpace(target) == "" {
-		return
+// choose is a click in the menu: there is no page to show the reason on, so it goes to the log.
+func (c *trayController) choose(action string) {
+	if err := c.handleAction(action); err != nil {
+		log.Printf("[system-tray] %s: %v", action, err)
 	}
-	var cmd *exec.Cmd
-	switch runtime.GOOS {
-	case "windows":
-		if strings.HasPrefix(target, "http://") || strings.HasPrefix(target, "https://") {
-			cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", target)
-		} else {
-			cmd = exec.Command("explorer.exe", target)
-		}
-	case "darwin":
-		cmd = exec.Command("open", target)
-	default:
-		cmd = exec.Command("xdg-open", target)
-	}
-	_ = cmd.Start()
 }
 
 func main() {
 	maybeRunPlatformHelper()
 
 	plugin.Run("official.system-tray", func(env plugin.RuntimeEnv, scope *plugin.Scope, mux *http.ServeMux) error {
-		releaseLease := env.AcquireLeaseContext(scope.Context(), "resident-system-tray")
-		scope.OnDispose(releaseLease)
+		scope.OnDispose(env.StayAwakeContext(scope.Context(), "system tray icon"))
 
 		ctrl := &trayController{
 			rootDir:   resolvePortableRoot(env.DataDir),
@@ -207,8 +180,12 @@ func main() {
 				Action string `json:"action"`
 			}
 			_ = json.NewDecoder(r.Body).Decode(&req)
-			ctrl.handleAction(strings.TrimSpace(req.Action))
 			w.Header().Set("Content-Type", "application/json")
+			if err := ctrl.handleAction(strings.TrimSpace(req.Action)); err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
+				return
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 		})
 

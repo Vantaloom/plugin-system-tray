@@ -131,7 +131,7 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 				ev := uint32(lParam & 0xFFFF)
 				switch ev {
 				case wmLButtonUp, wmLButtonDbl:
-					go ctrl.handleAction("open")
+					go ctrl.choose("open")
 				case wmRButtonUp, wmContextMenu:
 					showWin32PopupMenu(hwnd, ctrl)
 				}
@@ -259,12 +259,12 @@ func showWin32PopupMenu(hwnd syscall.Handle, ctrl *trayController) {
 	)
 	switch cmd {
 	case cmdOpenWorkbench:
-		go ctrl.handleAction("open")
+		go ctrl.choose("open")
 	case cmdOpenFolder:
-		go ctrl.handleAction("folder")
+		go ctrl.choose("folder")
 	case cmdRestart:
-		go ctrl.handleAction("restart")
+		go ctrl.choose("restart")
 	case cmdQuit:
-		go ctrl.handleAction("quit")
+		go ctrl.choose("quit")
 	}
 }

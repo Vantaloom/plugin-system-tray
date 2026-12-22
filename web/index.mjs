@@ -61,7 +61,8 @@ function SystemTraySettingsPage({ endpoint }) {
         body: JSON.stringify({ action }),
       });
       if (!res.ok) {
-        toast.error(`执行动作失败 (HTTP ${res.status})`);
+        const body = await res.json().catch(() => null);
+        toast.error(body?.error || `执行动作失败 (HTTP ${res.status})`);
         return;
       }
       toast.success(tip);

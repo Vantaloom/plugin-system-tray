@@ -29,12 +29,12 @@ type sniItem struct {
 }
 
 func (s *sniItem) Activate(x, y int32) *dbus.Error {
-	go s.ctrl.handleAction("open")
+	go s.ctrl.choose("open")
 	return nil
 }
 
 func (s *sniItem) SecondaryActivate(x, y int32) *dbus.Error {
-	go s.ctrl.handleAction("folder")
+	go s.ctrl.choose("folder")
 	return nil
 }
 
@@ -108,13 +108,13 @@ func (m *dbusMenu) Event(id int32, eventID string, data dbus.Variant, timestamp 
 	}
 	switch id {
 	case 1:
-		go m.ctrl.handleAction("open")
+		go m.ctrl.choose("open")
 	case 2:
-		go m.ctrl.handleAction("folder")
+		go m.ctrl.choose("folder")
 	case 4:
-		go m.ctrl.handleAction("restart")
+		go m.ctrl.choose("restart")
 	case 5:
-		go m.ctrl.handleAction("quit")
+		go m.ctrl.choose("quit")
 	}
 	return nil
 }

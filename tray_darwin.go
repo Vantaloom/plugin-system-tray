@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
@@ -19,6 +18,8 @@ import (
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
+
+	"vantaloom.dev/sdk/go/proc"
 )
 
 const macOSTrayHelperFlag = "--macos-tray-helper"
@@ -198,27 +199,8 @@ func maybeRunPlatformHelper() {
 }
 
 func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
-	selfExe, err := os.Executable()
+	helper, stdin, stdout, err := startTrayHelper(ctx)
 	if err != nil {
-		ctrl.status.set("macos-nsstatusitem", false, "", "resolve executable failed: "+err.Error())
-		return func() {}
-	}
-
-	cmd := exec.CommandContext(ctx, selfExe, macOSTrayHelperFlag)
-	cmd.Env = filterOutInternalEnv(os.Environ())
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		ctrl.status.set("macos-nsstatusitem", false, "", err.Error())
-		return func() {}
-	}
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		_ = stdinPipe.Close()
-		ctrl.status.set("macos-nsstatusitem", false, "", err.Error())
-		return func() {}
-	}
-	if err := cmd.Start(); err != nil {
-		_ = stdinPipe.Close()
 		ctrl.status.set("macos-nsstatusitem", false, "", err.Error())
 		return func() {}
 	}
@@ -248,7 +230,7 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 				default:
 				}
 			case strings.HasPrefix(line, "ACTION:"):
-				ctrl.handleAction(strings.TrimPrefix(line, "ACTION:"))
+				ctrl.choose(strings.TrimPrefix(line, "ACTION:"))
 			}
 		}
 	}()
@@ -262,10 +244,31 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 	}
 
 	return func() {
-		_ = stdinPipe.Close()
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
-		}
+		_ = stdin.Close()
+		_ = helper.KillTree()
 	}
+}
+
+// startTrayHelper runs this program once more for the icon, which needs a main thread of its own. It talks over its pipes.
+func startTrayHelper(ctx context.Context) (helper *proc.ManagedProcess, stdin, stdout *os.File, err error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	inR, stdin, err := os.Pipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	stdout, outW, err := os.Pipe()
+	if err != nil {
+		_, _ = inR.Close(), stdin.Close()
+		return nil, nil, nil, err
+	}
+	helper, err = proc.Start(ctx, proc.Spec{Path: exe, Args: []string{macOSTrayHelperFlag}, Env: proc.UserEnviron(), Stdin: inR, Stdout: outW})
+	_, _ = inR.Close(), outW.Close()
+	if err != nil {
+		_, _ = stdin.Close(), stdout.Close()
+		return nil, nil, nil, err
+	}
+	return helper, stdin, stdout, nil
 }
