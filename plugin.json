@@ -8,6 +8,13 @@
   "category": "panel",
   "summary": "系统托盘图标和快捷菜单",
   "description": "Vantaloom 运行时在系统托盘显示图标，菜单里可以打开工作台、打开存储目录、重启和退出。支持 Windows、macOS 和 Linux。",
+  "translations": {
+    "en": {
+      "name": "System tray",
+      "summary": "A tray icon with a quick menu",
+      "description": "Shows an icon in the system tray while Vantaloom runs. Its menu opens the workbench or the storage folder, restarts and quits. Works on Windows, macOS and Linux."
+    }
+  },
   "permissions": [
     "process"
   ],
