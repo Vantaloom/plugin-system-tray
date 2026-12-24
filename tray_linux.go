@@ -3,8 +3,10 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image/png"
 	"os"
 
 	"github.com/godbus/dbus/v5"
@@ -139,21 +141,40 @@ func (m *dbusMenu) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus.Error)
 	return []int32{}, []int32{}, nil
 }
 
-func buildBrandPixmap24() []sniPixmap {
-	const sz = 24
-	buf := make([]byte, sz*sz*4) // ARGB32 network byte order
-	for y := 0; y < sz; y++ {
-		for x := 0; x < sz; x++ {
-			off := (y*sz + x) * 4
-			if x >= 3 && x < sz-3 && y >= 3 && y < sz-3 {
-				buf[off+0] = 0xFF // A
-				buf[off+1] = 0x10 // R
-				buf[off+2] = 0xB9 // G (emerald/teal brand accent)
-				buf[off+3] = 0x81 // B
+// SNI expects ARGB in network byte order. Average premultiplied samples so
+// that transparent rounded corners stay clean on both light and dark panels.
+func trayPixmaps() ([]sniPixmap, error) {
+	src, err := png.Decode(bytes.NewReader(trayPNG))
+	if err != nil {
+		return nil, err
+	}
+	bounds := src.Bounds()
+	var out []sniPixmap
+	for _, size := range []int{16, 22, 24, 32, 48, 64} {
+		data := make([]byte, 0, size*size*4)
+		for y := 0; y < size; y++ {
+			for x := 0; x < size; x++ {
+				var a, r, g, b, n uint64
+				for sy := y * bounds.Dy() / size; sy < (y+1)*bounds.Dy()/size; sy++ {
+					for sx := x * bounds.Dx() / size; sx < (x+1)*bounds.Dx()/size; sx++ {
+						red, green, blue, alpha := src.At(sx, sy).RGBA()
+						a += uint64(alpha)
+						r += uint64(red)
+						g += uint64(green)
+						b += uint64(blue)
+						n++
+					}
+				}
+				if a == 0 {
+					data = append(data, 0, 0, 0, 0)
+					continue
+				}
+				data = append(data, byte(a/n>>8), byte(255*r/a), byte(255*g/a), byte(255*b/a))
 			}
 		}
+		out = append(out, sniPixmap{Width: int32(size), Height: int32(size), Data: data})
 	}
-	return []sniPixmap{{Width: sz, Height: sz, Data: buf}}
+	return out, nil
 }
 
 func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
@@ -176,7 +197,12 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 	_ = conn.Export(item, dbus.ObjectPath("/StatusNotifierItem"), "org.kde.StatusNotifierItem")
 	_ = conn.Export(menu, dbus.ObjectPath("/MenuBar"), "com.canonical.dbusmenu")
 
-	pix := buildBrandPixmap24()
+	pix, err := trayPixmaps()
+	if err != nil {
+		_ = conn.Close()
+		ctrl.status.set("linux-sni-dbus", false, busName, "decode app icon: "+err.Error())
+		return func() {}
+	}
 	_, _ = prop.Export(conn, dbus.ObjectPath("/StatusNotifierItem"), prop.Map{
 		"org.kde.StatusNotifierItem": {
 			"Category":   {Value: "ApplicationStatus", Writable: false, Emit: prop.EmitTrue},
@@ -185,7 +211,7 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 			"Status":     {Value: "Active", Writable: false, Emit: prop.EmitTrue},
 			"IconName":   {Value: "", Writable: false, Emit: prop.EmitTrue},
 			"IconPixmap": {Value: pix, Writable: false, Emit: prop.EmitTrue},
-			"ToolTip":    {Value: sniToolTip{Title: "Vantaloom 1.0", SubTitle: "本地工作台正在运行"}, Writable: false, Emit: prop.EmitTrue},
+			"ToolTip":    {Value: sniToolTip{Pixmaps: pix, Title: "Vantaloom", SubTitle: "本地工作台正在运行"}, Writable: false, Emit: prop.EmitTrue},
 			"ItemIsMenu": {Value: false, Writable: false, Emit: prop.EmitTrue},
 			"Menu":       {Value: dbus.ObjectPath("/MenuBar"), Writable: false, Emit: prop.EmitTrue},
 		},

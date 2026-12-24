@@ -35,7 +35,7 @@ const (
 	tpmReturnCmd   = 0x0100
 	tpmNonotify    = 0x0080
 
-	idiApplication = 32512
+	appIconResource = 1 // tools/windows-resources stamps this group before signing.
 
 	cmdOpenWorkbench = 1001
 	cmdOpenFolder    = 1002
@@ -44,27 +44,30 @@ const (
 )
 
 var (
-	user32               = syscall.NewLazyDLL("user32.dll")
-	shell32              = syscall.NewLazyDLL("shell32.dll")
-	kernel32             = syscall.NewLazyDLL("kernel32.dll")
-	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
-	procRegisterClassExW = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW  = user32.NewProc("CreateWindowExW")
-	procDefWindowProcW   = user32.NewProc("DefWindowProcW")
-	procDestroyWindow    = user32.NewProc("DestroyWindow")
-	procGetMessageW      = user32.NewProc("GetMessageW")
-	procTranslateMessage = user32.NewProc("TranslateMessage")
-	procDispatchMessageW = user32.NewProc("DispatchMessageW")
-	procPostMessageW     = user32.NewProc("PostMessageW")
-	procPostQuitMessage  = user32.NewProc("PostQuitMessage")
-	procLoadIconW        = user32.NewProc("LoadIconW")
-	procCreatePopupMenu  = user32.NewProc("CreatePopupMenu")
-	procAppendMenuW      = user32.NewProc("AppendMenuW")
-	procTrackPopupMenu   = user32.NewProc("TrackPopupMenu")
-	procDestroyMenu      = user32.NewProc("DestroyMenu")
-	procGetCursorPos     = user32.NewProc("GetCursorPos")
-	procSetForegroundWnd = user32.NewProc("SetForegroundWindow")
-	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
+	user32                       = syscall.NewLazyDLL("user32.dll")
+	shell32                      = syscall.NewLazyDLL("shell32.dll")
+	kernel32                     = syscall.NewLazyDLL("kernel32.dll")
+	procGetModuleHandleW         = kernel32.NewProc("GetModuleHandleW")
+	procRegisterClassExW         = user32.NewProc("RegisterClassExW")
+	procCreateWindowExW          = user32.NewProc("CreateWindowExW")
+	procDefWindowProcW           = user32.NewProc("DefWindowProcW")
+	procDestroyWindow            = user32.NewProc("DestroyWindow")
+	procGetMessageW              = user32.NewProc("GetMessageW")
+	procTranslateMessage         = user32.NewProc("TranslateMessage")
+	procDispatchMessageW         = user32.NewProc("DispatchMessageW")
+	procPostMessageW             = user32.NewProc("PostMessageW")
+	procPostQuitMessage          = user32.NewProc("PostQuitMessage")
+	procLoadImageW               = user32.NewProc("LoadImageW")
+	procGetSystemMetrics         = user32.NewProc("GetSystemMetrics")
+	procCreateIconFromResourceEx = user32.NewProc("CreateIconFromResourceEx")
+	procDestroyIcon              = user32.NewProc("DestroyIcon")
+	procCreatePopupMenu          = user32.NewProc("CreatePopupMenu")
+	procAppendMenuW              = user32.NewProc("AppendMenuW")
+	procTrackPopupMenu           = user32.NewProc("TrackPopupMenu")
+	procDestroyMenu              = user32.NewProc("DestroyMenu")
+	procGetCursorPos             = user32.NewProc("GetCursorPos")
+	procSetForegroundWnd         = user32.NewProc("SetForegroundWindow")
+	procShellNotifyIconW         = shell32.NewProc("Shell_NotifyIconW")
 )
 
 type wndClassExW struct {
@@ -111,6 +114,28 @@ type notifyIconDataW struct {
 	DwInfoFlags      uint32
 	GuidItem         [16]byte
 	HBalloonIcon     syscall.Handle
+}
+
+func loadTrayIcon(module uintptr) (uintptr, error) {
+	const (
+		imageIcon  = 1
+		smCxSmIcon = 49
+		smCySmIcon = 50
+	)
+	width, _, _ := procGetSystemMetrics.Call(smCxSmIcon)
+	height, _, _ := procGetSystemMetrics.Call(smCySmIcon)
+	if module != 0 {
+		icon, _, _ := procLoadImageW.Call(module, appIconResource, imageIcon, width, height, 0)
+		if icon != 0 {
+			return icon, nil
+		}
+	}
+	// A plain go build has no PE resources. Decode the identical packaged PNG.
+	icon, _, err := procCreateIconFromResourceEx.Call(uintptr(unsafe.Pointer(&trayPNG[0])), uintptr(len(trayPNG)), 1, 0x00030000, width, height, 0)
+	if icon == 0 {
+		return 0, err
+	}
+	return icon, nil
 }
 
 func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
@@ -174,7 +199,14 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 		}
 		hwnd := syscall.Handle(hwndRaw)
 
-		hIcon, _, _ := procLoadIconW.Call(0, uintptr(idiApplication))
+		hIcon, iconErr := loadTrayIcon(hInst)
+		if iconErr != nil {
+			ctrl.status.set("win32-shell-notify", false, "", "load app icon: "+iconErr.Error())
+			_, _, _ = procDestroyWindow.Call(hwndRaw)
+			hwndCh <- 0
+			return
+		}
+		defer procDestroyIcon.Call(hIcon)
 		var nid notifyIconDataW
 		nid.CbSize = uint32(unsafe.Sizeof(nid))
 		nid.HWnd = hwnd
@@ -182,7 +214,7 @@ func startPlatformTray(ctx context.Context, ctrl *trayController) func() {
 		nid.UFlags = nifMessage | nifIcon | nifTip
 		nid.UCallbackMessage = wmTrayCallback
 		nid.HIcon = syscall.Handle(hIcon)
-		tip, _ := syscall.UTF16FromString("Vantaloom 1.0")
+		tip, _ := syscall.UTF16FromString("Vantaloom")
 		copy(nid.SzTip[:], tip)
 
 		ok, _, addErr := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))

@@ -133,8 +133,17 @@ func runMacOSPureGoTrayHelper() int {
 
 					btn := pinnedStatusItem.Send(objc.RegisterName("button"))
 					if btn != 0 {
-						btn.Send(objc.RegisterName("setTitle:"), nsString("VTL"))
-						btn.Send(objc.RegisterName("setToolTip:"), nsString("Vantaloom 1.0"))
+						data := objc.ID(objc.GetClass("NSData")).Send(objc.RegisterName("dataWithBytes:length:"), &trayPNG[0], uintptr(len(trayPNG)))
+						image := objc.ID(objc.GetClass("NSImage")).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("initWithData:"), data)
+						if image == 0 {
+							emitHelperLine("ERR:cannot decode tray icon")
+							return
+						}
+						// NSSize is two CGFloat values on both supported macOS architectures.
+						image.Send(objc.RegisterName("setSize:"), struct{ Width, Height float64 }{18, 18})
+						btn.Send(objc.RegisterName("setImage:"), image)
+						image.Send(objc.RegisterName("release"))
+						btn.Send(objc.RegisterName("setToolTip:"), nsString("Vantaloom"))
 					}
 
 					menuAlloc := objc.ID(objc.GetClass("NSMenu")).Send(objc.RegisterName("alloc"))
