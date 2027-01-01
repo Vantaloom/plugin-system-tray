@@ -42,10 +42,11 @@ func (s *trayStatus) snapshot() (string, bool, string, string) {
 }
 
 type trayController struct {
-	rootDir   string
-	dataDir   string
-	kernelURL string
-	status    *trayStatus
+	rootDir     string
+	dataDir     string
+	kernelURL   string
+	status      *trayStatus
+	reportError func(string, error)
 }
 
 func resolvePortableRoot(dataDir string) string {
@@ -134,6 +135,9 @@ func (c *trayController) start(program string, args ...string) error {
 // choose is a click in the menu: there is no page to show the reason on, so it goes to the log.
 func (c *trayController) choose(action string) {
 	if err := c.handleAction(action); err != nil {
+		if c.reportError != nil {
+			c.reportError("tray.action", err)
+		}
 		log.Printf("[system-tray] %s: %v", action, err)
 	}
 }
@@ -145,10 +149,11 @@ func main() {
 		scope.OnDispose(env.StayAwakeContext(scope.Context(), "system tray icon"))
 
 		ctrl := &trayController{
-			rootDir:   resolvePortableRoot(env.DataDir),
-			dataDir:   env.DataDir,
-			kernelURL: strings.TrimRight(env.KernelURL, "/"),
-			status:    &trayStatus{},
+			rootDir:     resolvePortableRoot(env.DataDir),
+			dataDir:     env.DataDir,
+			kernelURL:   strings.TrimRight(env.KernelURL, "/"),
+			status:      &trayStatus{},
+			reportError: env.ReportError,
 		}
 
 		ctx, cancel := context.WithCancel(scope.Context())
@@ -182,6 +187,7 @@ func main() {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			w.Header().Set("Content-Type", "application/json")
 			if err := ctrl.handleAction(strings.TrimSpace(req.Action)); err != nil {
+				env.ReportError("tray.action", err)
 				w.WriteHeader(http.StatusInternalServerError)
 				_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": err.Error()})
 				return
